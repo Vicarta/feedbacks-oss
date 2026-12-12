@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { test } from "node:test";
 import { PGlite } from "@electric-sql/pglite";
+import { createApp } from "../src/server/app.js";
 import { Database } from "../src/server/db.js";
 import { migrate } from "../src/server/migrations.js";
 import { Operations } from "../src/server/operations.js";
@@ -34,14 +36,12 @@ async function fixture() {
     },
   };
   await migrate(db);
-  const ops = new Operations(
-    db,
-    store as any,
-    {
-      production: false,
-      organizationId: "synthetic",
-    } as any,
-  );
+  const config = {
+    appOrigin: "http://localhost:3000",
+    production: false,
+    organizationId: "synthetic",
+  } as any;
+  const ops = new Operations(db, store as any, config);
   const owner = await ops.auth.bootstrap(
     "diag-owner@example.test",
     "Owner",
@@ -57,7 +57,7 @@ async function fixture() {
     context: { url: "https://example.test/page", viewport: { width: 1000, height: 800 } },
     idempotencyKey: randomUUID(),
   });
-  return { pg, db, ops, store, objects, owner, project, thread };
+  return { pg, db, ops, store, objects, owner, project, thread, config };
 }
 
 function manifest(evidenceId: string, fileId: string, startedAt: string) {
@@ -324,36 +324,118 @@ test("24-hour pending expiry retains a visible receipt and cleans private chunks
   }
 });
 
-test("an uncertain object write does not strand untracked private bytes", async () => {
+test("a failed diagnostic chunk write returns an incident ID and logs safe storage metadata", async (t) => {
   const f = await fixture();
+  t.after(() => f.pg.close());
+  const evidenceId = randomUUID();
+  const fileId = randomUUID();
+  await f.ops.executeOperation(f.owner, "diagnostics.begin", {
+    threadId: f.thread.id,
+    revision: f.thread.revision,
+    evidenceId,
+    idempotencyKey: randomUUID(),
+    sourceUrl: "https://example.test/page",
+    startedAt: new Date().toISOString(),
+  });
+  const token = await f.ops.auth.issueToken(
+    f.db,
+    f.owner,
+    {
+      name: "Test extension",
+      projectIds: [f.project.id],
+      scopes: ["diagnostics.putChunk"],
+      expiresInDays: 30,
+    },
+    "extension",
+  );
+  const server = createApp(f.config, f.db, f.store as any).listen(0, "127.0.0.1");
+  const closed = () => new Promise<void>((resolve) => server.close(() => resolve()));
   try {
-    const evidenceId = randomUUID(),
-      fileId = randomUUID();
-    await f.ops.executeOperation(f.owner, "diagnostics.begin", {
-      threadId: f.thread.id,
-      revision: f.thread.revision,
-      evidenceId,
-      idempotencyKey: randomUUID(),
-      sourceUrl: "https://example.test/page",
-      startedAt: new Date().toISOString(),
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const postChunk = () =>
+      fetch(`http://127.0.0.1:${address.port}/api/diagnostics.putChunk`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token.token}`,
+        },
+        body: JSON.stringify({
+          evidenceId,
+          fileId,
+          sequence: 0,
+          sha256: sha(raw),
+          contentBase64: Buffer.from(raw).toString("base64"),
+        }),
+      });
+    const log = t.mock.method(console, "error", () => {});
+    const originalPut = f.store.put;
+    const failures = [
+      {
+        error: Object.assign(new Error("private storage details"), {
+          name: "AccessDenied",
+          Code: "AccessDenied",
+          $metadata: { httpStatusCode: 403, requestId: "tx-synthetic-123" },
+        }),
+        expected: {
+          errorName: "AccessDenied",
+          errorCode: "AccessDenied",
+          httpStatus: 403,
+          storageRequestId: "tx-synthetic-123",
+        },
+      },
+      {
+        error: Object.assign(
+          new Error("private network details", {
+            cause: Object.assign(new Error("private hostname"), { code: "ETIMEDOUT" }),
+          }),
+          { name: "TimeoutError", $metadata: { requestId: "not a safe request ID" } },
+        ),
+        expected: { errorName: "TimeoutError", errorCode: "ETIMEDOUT" },
+      },
+    ];
+    const incidentIds = new Set<string>();
+    for (const { error, expected } of failures) {
+      f.store.put = async (key, bytes) => {
+        await originalPut(key, bytes);
+        throw error;
+      };
+      const response = await postChunk();
+      assert.equal(response.status, 503);
+      const body = await response.json();
+      assert.equal(body.error.code, "UPLOAD_FAILED");
+      const incidentId = body.error.message.match(/Incident ID: ([a-f0-9]{16})$/)?.[1];
+      assert.ok(incidentId);
+      assert.deepEqual(body, {
+        ok: false,
+        error: {
+          code: "UPLOAD_FAILED",
+          message: `Private diagnostic storage is unavailable; retry this chunk. Incident ID: ${incidentId}`,
+        },
+      });
+      const args = log.mock.calls.at(-1)?.arguments;
+      assert.equal(args?.length, 1);
+      assert.deepEqual(JSON.parse(String(args?.[0])), {
+        event: "diagnostic_chunk_write_failed",
+        incidentId,
+        ...expected,
+      });
+      incidentIds.add(incidentId);
+      assert.equal(f.objects.size, 0);
+    }
+    assert.equal(incidentIds.size, failures.length);
+    assert.equal(log.mock.callCount(), failures.length);
+    f.store.put = originalPut;
+    const retry = await postChunk();
+    assert.equal(retry.status, 200);
+    assert.deepEqual((await retry.json()).data, {
+      sha256: sha(raw),
+      byteLength: raw.byteLength,
     });
-    f.store.put = async (key: string, bytes: Buffer) => {
-      f.objects.set(key, bytes);
-      throw new Error("synthetic timeout after storing");
-    };
-    await assert.rejects(
-      f.ops.executeOperation(f.owner, "diagnostics.putChunk", {
-        evidenceId,
-        fileId,
-        sequence: 0,
-        sha256: sha(raw),
-        contentBase64: Buffer.from(raw).toString("base64"),
-      }),
-      { code: "UPLOAD_FAILED" },
-    );
-    assert.equal(f.objects.size, 0);
+    assert.equal(f.objects.size, 1);
   } finally {
-    await f.pg.close();
+    await closed();
   }
 });
 

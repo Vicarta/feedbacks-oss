@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type { Actor } from "../../shared/contracts.js";
 import type { DiagnosticManifestV1 } from "../../shared/screenshot-diagnostics.js";
@@ -124,6 +124,44 @@ async function preflightChunk(db: Database, actor: Actor, input: any, bytes: Buf
   return { row, prior: false };
 }
 
+function logField(value: unknown): string | undefined {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+    ? value
+    : undefined;
+}
+
+function logChunkWriteFailure(error: unknown): string {
+  const incidentId = randomBytes(8).toString("hex");
+  const failure = error as {
+    name?: unknown;
+    Code?: unknown;
+    code?: unknown;
+    cause?: { code?: unknown };
+    $metadata?: { httpStatusCode?: unknown; requestId?: unknown };
+  } | null;
+  const httpStatus = failure?.$metadata?.httpStatusCode;
+  console.error(
+    JSON.stringify({
+      event: "diagnostic_chunk_write_failed",
+      incidentId,
+      errorName: logField(failure?.name) ?? "UnknownError",
+      errorCode:
+        logField(failure?.Code) ??
+        logField(failure?.code) ??
+        logField(failure?.cause?.code),
+      httpStatus:
+        typeof httpStatus === "number" &&
+        Number.isInteger(httpStatus) &&
+        httpStatus >= 100 &&
+        httpStatus <= 599
+          ? httpStatus
+          : undefined,
+      storageRequestId: logField(failure?.$metadata?.requestId),
+    }),
+  );
+  return incidentId;
+}
+
 export async function putDiagnosticChunk(
   db: Database,
   store: AssetStore,
@@ -142,7 +180,8 @@ export async function putDiagnosticChunk(
   await db.query("INSERT INTO diagnostic_cleanup_objects(object_key) VALUES($1)", [key]);
   try {
     await store.put(key, bytes, "application/octet-stream");
-  } catch {
+  } catch (error) {
+    const incidentId = logChunkWriteFailure(error);
     try {
       await store.remove(key);
       await db.query("DELETE FROM diagnostic_cleanup_objects WHERE object_key=$1", [key]);
@@ -151,7 +190,7 @@ export async function putDiagnosticChunk(
     }
     fail(
       "UPLOAD_FAILED",
-      "Private diagnostic storage is unavailable; retry this chunk",
+      `Private diagnostic storage is unavailable; retry this chunk. Incident ID: ${incidentId}`,
       503,
     );
   }
